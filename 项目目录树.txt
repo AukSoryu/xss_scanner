@@ -1,0 +1,33 @@
+xss_scanner/
+├── main.py                     # 主入口（支持 --cookie, --headers）
+├── config.py                   # 全局配置（超时、深度、代理、并发等）
+├── requirements.txt            # Python 依赖列表（需自行创建）
+├── core/
+│   ├── crawler.py              # 动态爬虫（浏览器复用、链接提取、重试）
+│   ├── requester.py            # HTTP 请求封装（代理、重试、Cookie/Header 导入）
+│   ├── reporter.py             # 报告生成（CSV + JSON，含风险等级与修复建议）
+│   ├── scanner.py              # 总调度器（并发扫描、中断恢复、进度保存）
+│   └── blind_xss.py            # 盲打基础模块（简单回调服务器，可选）
+├── detectors/
+│   ├── reflected.py            # 反射型 XSS 检测（GET 参数、表单）
+│   ├── stored.py               # 存储型 XSS 检测（多页面验证、轮询、清理）
+│   ├── dom.py                  # DOM 型 XSS 检测（多 source、浏览器引擎）
+│   └── context.py              # 上下文分析（HTML、属性、JS、textarea）
+├── payloads/
+│   ├── payload_manager.py      # Payload 统一管理 + 上下文探针
+│   ├── html_payloads.py        # HTML 上下文 Payload（已扩展）
+│   ├── attr_payloads.py        # 属性上下文 Payload（已扩展）
+│   ├── js_payloads.py          # JS 上下文 Payload（已扩展）
+│   └── dom_payloads.py         # DOM 型 Payload
+├── browser/
+│   ├── network_hook.js         # fetch / XHR Hook（控制台输出）
+│   ├── playwright_engine.py    # 浏览器引擎（上下文管理、自动注入、日志清理）
+│   └── sink_hook.js            # DOM Sink Hook（增强：eval、setTimeout 等）
+├── utils/
+│   ├── parser.py               # 页面解析（提取表单、URL 参数）
+│   ├── encoder.py              # 编码器（URL、HTML 实体、Unicode）
+│   ├── dedupe.py               # 结果去重
+│   └── logger.py               # 日志系统（基础实现，未全面集成）
+├── tests/                      # 单元测试目录
+│   └── test_detectors.py       # 上下文检测器测试
+└── results/                    # 扫描报告输出目录（自动创建）
