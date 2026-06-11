@@ -1,51 +1,69 @@
-"""
-总调度器：爬取、扫描、去重、报告生成
-支持：
-- 多线程并发扫描
-- Ctrl+C 中断保存进度
-- Cookie / Header 导入
-- 存储型检测需要 all_urls 参数
-"""
-import signal
-import sys
+"""Scan orchestration: crawling, checks, dedupe, progress, and reports."""
+
 import json
 import os
+import signal
+import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from core.crawler import DynamicCrawler
-from core.requester import get_session, import_cookies, import_headers
-from utils.parser import extract_forms, extract_url_params
-from utils.dedupe import ResultDeduplicator
-from utils.logger import setup_logger
+from urllib.parse import urlparse
+
+from config import Config
+from core.crawler import DynamicCrawler, StaticCrawler
+from core.reporter import generate_report
+from core.requester import clone_session, get_session, import_cookies, import_headers
+from core.safety import SafetyController, SafetyPolicy
+from detectors.dom import test_dom_xss
 from detectors.reflected import test_reflected_xss
 from detectors.stored import test_stored_xss
-from detectors.dom import test_dom_xss
-from core.reporter import generate_report
-from config import Config
+from utils.dedupe import ResultDeduplicator
+from utils.logger import setup_logger
+from utils.parser import extract_forms, extract_url_params
 
 
 class XSSScanner:
     def __init__(self, target_url, cookie=None, headers=None):
         self.target_url = target_url
-        self.session = get_session()
-        # 导入 Cookie 和 Header
+        self.base_session = get_session()
+
         if cookie:
-            import_cookies(self.session, cookie)
+            import_cookies(self.base_session, cookie)
         if headers:
-            import_headers(self.session, headers)
+            import_headers(self.base_session, headers)
 
         self.results = []
         self.dedupe = ResultDeduplicator()
         self.scanned_urls = set()
-        self.all_urls = []          # 存储所有待扫描的URL
+        self.all_urls = []
         self.should_stop = False
-        self.logger = setup_logger("XSSScanner")
+        self.lock = threading.Lock()
+        self.logger = setup_logger("XSSScanner", Config.LOG_LEVEL)
+        self.safety = SafetyController(
+            SafetyPolicy(
+                target_url=target_url,
+                production_mode=Config.PRODUCTION_MODE,
+                allowed_hosts=Config.ALLOWED_HOSTS,
+                include_paths=Config.INCLUDE_PATHS,
+                exclude_paths=Config.EXCLUDE_PATHS,
+                read_only=Config.READ_ONLY,
+                request_budget=Config.REQUEST_BUDGET,
+            )
+        )
 
-        # 进度文件路径
-        safe_target = target_url.replace("://", "_").replace("/", "_").replace("?", "_")
-        self.progress_file = f"results/{safe_target}_progress.json"
+        os.makedirs(Config.RESULTS_DIR, exist_ok=True)
+        safe_target = self._safe_target_name(target_url)
+        self.progress_file = os.path.join(Config.RESULTS_DIR, f"{safe_target}_progress.json")
 
-        # 注册信号处理
-        signal.signal(signal.SIGINT, self.signal_handler)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGINT, self.signal_handler)
+
+    @staticmethod
+    def _safe_target_name(url):
+        parsed = urlparse(url)
+        host = parsed.netloc.replace(":", "_") or "target"
+        path = parsed.path.strip("/").replace("/", "_")
+        return "_".join(part for part in [host, path] if part)
 
     def signal_handler(self, sig, frame):
         self.logger.warning("收到中断信号，保存进度后退出...")
@@ -54,119 +72,162 @@ class XSSScanner:
         sys.exit(0)
 
     def save_progress(self):
-        """保存当前扫描进度（已扫描URL和已发现结果）"""
-        os.makedirs("results", exist_ok=True)
+        """保存当前扫描进度。"""
         data = {
-            "scanned_urls": list(self.scanned_urls),
+            "scanned_urls": sorted(self.scanned_urls),
             "results": self.results,
-            "target_url": self.target_url
+            "target_url": self.target_url,
         }
-        with open(self.progress_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-        self.logger.info(f"进度已保存至 {self.progress_file}")
+        with self.lock:
+            with open(self.progress_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+        self.logger.info("进度已保存至 %s", self.progress_file)
 
     def load_progress(self):
-        """加载之前未完成的扫描进度"""
-        if os.path.exists(self.progress_file):
-            try:
-                with open(self.progress_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                # 仅当目标URL一致时才恢复
-                if data.get("target_url") == self.target_url:
-                    self.scanned_urls = set(data.get("scanned_urls", []))
-                    self.results = data.get("results", [])
-                    # 恢复去重集合
-                    for r in self.results:
-                        self.dedupe.is_duplicate(r)
-                    self.logger.info(f"恢复进度: 已扫描 {len(self.scanned_urls)} 个页面，已有 {len(self.results)} 个结果")
-                else:
-                    self.logger.info("目标URL不同，不恢复旧进度")
-            except Exception as e:
-                self.logger.error(f"加载进度文件失败: {e}")
-
-    def add_results(self, results):
-        """添加扫描结果，自动去重"""
-        for result in results:
-            if not self.dedupe.is_duplicate(result):
-                self.results.append(result)
-
-    def scan_url(self, url):
-        """扫描单个URL（反射、存储、DOM）"""
-        if url in self.scanned_urls or self.should_stop:
+        """加载之前未完成的扫描进度。"""
+        if not os.path.exists(self.progress_file):
             return
-        self.scanned_urls.add(url)
-        self.logger.info(f"[SCAN] {url}")
 
         try:
-            resp = self.session.get(url, timeout=Config.TIMEOUT)
-            html = resp.text
-        except Exception as e:
-            self.logger.error(f"页面请求失败: {url} - {e}")
+            with open(self.progress_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("target_url") != self.target_url:
+                self.logger.info("目标 URL 不同，不恢复旧进度")
+                return
+
+            self.scanned_urls = set(data.get("scanned_urls", []))
+            self.results = data.get("results", [])
+            for result in self.results:
+                self.dedupe.is_duplicate(result)
+            self.logger.info(
+                "恢复进度: 已扫描 %s 个页面，已有 %s 个结果",
+                len(self.scanned_urls),
+                len(self.results),
+            )
+        except Exception as exc:
+            self.logger.error("加载进度文件失败: %s", exc)
+
+    def add_results(self, results):
+        """添加扫描结果，自动去重。"""
+        with self.lock:
+            for result in results:
+                if not self.dedupe.is_duplicate(result):
+                    self.results.append(result)
+
+    def crawl_urls(self):
+        """Crawl URLs and gracefully fall back to static crawling."""
+        if Config.ENABLE_BROWSER:
+            try:
+                crawler = DynamicCrawler(self.target_url, max_depth=Config.MAX_DEPTH, safety=self.safety)
+                crawler.crawl(self.target_url)
+                urls = crawler.get_urls()
+            except Exception as exc:
+                self.logger.warning("动态爬虫失败，降级为静态爬虫: %s", exc)
+                urls = StaticCrawler(self.base_session, self.target_url, Config.MAX_DEPTH, safety=self.safety).crawl()
+        else:
+            urls = StaticCrawler(self.base_session, self.target_url, Config.MAX_DEPTH, safety=self.safety).crawl()
+
+        if self.target_url not in urls:
+            urls.append(self.target_url)
+        return sorted(set(urls))
+
+    def scan_url(self, url):
+        """扫描单个 URL。"""
+        with self.lock:
+            if url in self.scanned_urls or self.should_stop:
+                return
+            self.scanned_urls.add(url)
+
+        self.logger.info("[SCAN] %s", url)
+        session = clone_session(self.base_session)
+        decision = self.safety.check_url(url)
+        if not decision.allowed:
+            self.logger.info("[SKIP] %s - %s", url, decision.reason)
             return
 
-        # 提取表单和URL参数
+        try:
+            if not self.safety.consume_request():
+                self.logger.warning("请求预算已耗尽，跳过: %s", url)
+                return
+            resp = session.get(url, timeout=Config.TIMEOUT)
+            resp.raise_for_status()
+            html = resp.text
+        except Exception as exc:
+            self.logger.error("页面请求失败: %s - %s", url, exc)
+            return
+
         forms = extract_forms(url, html)
+        forms = [form for form in forms if self.safety.check_form(form).allowed]
         params = extract_url_params(url)
 
-        # 反射型检测
-        reflected_results = test_reflected_xss(self.session, url, params, forms, [])
-        self.add_results(reflected_results)
+        if Config.ENABLE_REFLECTED:
+            reflected_results = test_reflected_xss(session, url, params, forms, safety=self.safety)
+            self.add_results(reflected_results)
 
-        # 存储型检测（需要传入所有URL列表，用于多页面验证）
-        stored_results = test_stored_xss(self.session, url, forms, self.all_urls)
-        self.add_results(stored_results)
+        if Config.ENABLE_STORED:
+            stored_results = test_stored_xss(session, url, forms, self.all_urls)
+            self.add_results(stored_results)
 
-        # DOM型检测
-        dom_results = test_dom_xss(url, [])
-        self.add_results(dom_results)
+        if Config.ENABLE_DOM:
+            dom_results = test_dom_xss(url)
+            self.add_results(dom_results)
 
-        # 每扫描完10个页面保存一次进度
-        if len(self.scanned_urls) % 10 == 0:
+        if Config.DELAY:
+            time.sleep(Config.DELAY)
+
+        with self.lock:
+            scanned_count = len(self.scanned_urls)
+        if scanned_count % 10 == 0:
             self.save_progress()
 
     def run(self):
-        """主入口：爬取URL -> 并发扫描 -> 生成报告"""
-        self.logger.info(f"开始扫描目标: {self.target_url}")
-        self.load_progress()   # 尝试恢复进度
+        """主入口：爬取 URL -> 并发扫描 -> 生成报告。"""
+        self.logger.info("开始扫描目标: %s", self.target_url)
+        self._confirm_scope()
+        self.load_progress()
 
-        # 1. 爬取所有同域URL
-        if not self.scanned_urls:
-            # 首次扫描，执行完整爬虫
-            crawler = DynamicCrawler(self.target_url, max_depth=Config.MAX_DEPTH)
-            crawler.crawl(self.target_url)
-            urls = crawler.get_urls()
-            if self.target_url not in urls:
-                urls.append(self.target_url)
-            self.all_urls = list(set(urls))
-        else:
-            # 已有部分扫描，仍需爬取全部URL，但过滤掉已扫描的
-            crawler = DynamicCrawler(self.target_url, max_depth=Config.MAX_DEPTH)
-            crawler.crawl(self.target_url)
-            urls = crawler.get_urls()
-            if self.target_url not in urls:
-                urls.append(self.target_url)
-            self.all_urls = [u for u in set(urls) if u not in self.scanned_urls]
+        crawled_urls = self.crawl_urls()
+        self.all_urls = [url for url in crawled_urls if url not in self.scanned_urls]
 
         total_urls = len(self.scanned_urls) + len(self.all_urls)
-        self.logger.info(f"共发现 {total_urls} 个页面，本次待扫描 {len(self.all_urls)} 个")
+        self.logger.info("共发现 %s 个页面，本次待扫描 %s 个", total_urls, len(self.all_urls))
 
-        # 2. 并发扫描
         with ThreadPoolExecutor(max_workers=Config.THREADS) as executor:
             futures = {executor.submit(self.scan_url, url): url for url in self.all_urls}
             for future in as_completed(futures):
                 if self.should_stop:
-                    executor.shutdown(wait=False)
+                    executor.shutdown(wait=False, cancel_futures=True)
                     break
+
                 url = futures[future]
                 try:
                     future.result()
-                except Exception as e:
-                    self.logger.error(f"扫描 {url} 时发生异常: {e}")
+                except Exception as exc:
+                    self.logger.error("扫描 %s 时发生异常: %s", url, exc)
 
-        # 3. 扫描完成
-        self.logger.info(f"扫描结束，共发现 {len(self.results)} 个漏洞")
-        generate_report(self.results, self.target_url)
+        self.logger.info("扫描结束，共发现 %s 个漏洞", len(self.results))
+        report_paths = generate_report(self.results, self.target_url, safety_summary=self.safety.summary())
 
-        # 4. 删除进度文件（扫描完整）
         if os.path.exists(self.progress_file):
             os.remove(self.progress_file)
+
+        return report_paths
+
+    def _confirm_scope(self):
+        if not Config.PRODUCTION_MODE or not Config.REQUIRE_CONFIRM:
+            return
+
+        summary = self.safety.summary()["policy"]
+        message = (
+            "\n生产安全模式已启用，请确认你拥有授权。\n"
+            f"目标: {self.target_url}\n"
+            f"允许 Host: {', '.join(summary['allowed_hosts'])}\n"
+            f"包含路径: {', '.join(summary['include_paths'])}\n"
+            f"排除路径: {', '.join(summary['exclude_paths']) or '(无)'}\n"
+            f"只读模式: {summary['read_only']}\n"
+            f"请求预算: {summary['request_budget']}\n"
+            "输入 YES 继续: "
+        )
+        answer = input(message)
+        if answer.strip() != "YES":
+            raise SystemExit("用户未确认授权范围，扫描已取消。")
