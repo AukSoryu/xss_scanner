@@ -1,5 +1,9 @@
-import json
+from pathlib import Path
 from playwright.sync_api import sync_playwright
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
 
 class BrowserEngine:
     def __init__(self, headless=True):
@@ -29,20 +33,15 @@ class BrowserEngine:
         self.page.on("request", self.handle_request)
         self.page.on("framenavigated", self._inject_hooks_to_frame)
 
-    def clear_logs(self):
-        """清空控制台和网络日志（每次测试前调用）"""
-        self.console_messages.clear()
-        self.network_logs.clear()
-
     def get_new_requests(self):
         """获取本次导航后新产生的网络请求（需配合监听，简化版返回network_logs）"""
         return self.network_logs
 
     def _inject_hooks_to_frame(self, frame):
         try:
-            with open("browser/sink_hook.js", "r", encoding="utf-8") as f:
+            with open(SCRIPT_DIR / "sink_hook.js", "r", encoding="utf-8") as f:
                 sink_script = f.read()
-            with open("browser/network_hook.js", "r", encoding="utf-8") as f:
+            with open(SCRIPT_DIR / "network_hook.js", "r", encoding="utf-8") as f:
                 net_script = f.read()
             frame.add_script_tag(content=sink_script)
             frame.add_script_tag(content=net_script)
@@ -86,5 +85,7 @@ class BrowserEngine:
     def close(self):
         if self.browser:
             self.browser.close()
+            self.browser = None
         if self.playwright:
             self.playwright.stop()
+            self.playwright = None
